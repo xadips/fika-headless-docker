@@ -1,4 +1,4 @@
-FROM debian:bookworm-slim AS base
+FROM debian:trixie-slim AS base
 USER root
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -81,8 +81,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
     cron \
     xz-utils
-RUN mkdir /wine-tkg-ntsync && curl -sL "https://github.com/Kron4ek/Wine-Builds/releases/download/10.9/wine-10.9-staging-tkg-ntsync-amd64-wow64.tar.xz" | tar xvJ -C /wine-tkg-ntsync
-RUN mv /wine-tkg-ntsync/wine-10.9-staging-tkg-ntsync-amd64-wow64/* /wine-tkg-ntsync
+RUN mkdir /wine-tkg-ntsync && curl -sL "https://github.com/Kron4ek/Wine-Builds/releases/download/11.8/wine-11.8-staging-tkg-amd64-wow64.tar.xz" | tar xvJ -C /wine-tkg-ntsync
+RUN mv /wine-tkg-ntsync/wine-11.8-staging-tkg-amd64-wow64/* /wine-tkg-ntsync
 RUN mkdir /wine-ge && \
     curl -sL "https://github.com/GloriousEggroll/wine-ge-custom/releases/download/GE-Proton8-26/wine-lutris-GE-Proton8-26-x86_64.tar.xz" | tar xvJ -C /wine-ge
 RUN mv /wine-ge/lutris-GE-Proton8-26-x86_64/* /wine-ge
@@ -94,7 +94,7 @@ ENV WINE_BIN_PATH=/wine-ge/bin
 # This is required to run wineboot properly
 RUN sudo mkdir -pm755 /etc/apt/keyrings \
     && sudo wget -O /etc/apt/keyrings/winehq-archive.key https://dl.winehq.org/wine-builds/winehq.key \
-    && sudo wget -NP /etc/apt/sources.list.d/ https://dl.winehq.org/wine-builds/debian/dists/bookworm/winehq-bookworm.sources \
+    && sudo wget -NP /etc/apt/sources.list.d/ https://dl.winehq.org/wine-builds/debian/dists/trixie/winehq-trixie.sources \
     && dpkg --add-architecture i386 \
     && apt-get update \
     && DEBIAN_FRONTEND="noninteractive" apt-get install -y --install-recommends winehq-${WINE_BRANCH} zstd libc-bin libc6 \
