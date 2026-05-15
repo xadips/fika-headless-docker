@@ -1,222 +1,475 @@
-#!/bin/bash -e
+#!/bin/bash
+set -e
 
-set_paths() {
-    if [[ "$USE_PELICAN" == "true" ]]; then
-        eft_dir=/home/container/tarkov
+PUID="${PUID:-1000}"
+PGID="${PGID:-1000}"
+USER_NAME="${USER_NAME:-fika}"
+GROUP_NAME="${GROUP_NAME:-fika}"
+BACKEND_PORT="${BACKEND_PORT:-6969}"
+BACKEND_IP="${BACKEND_IP:-127.0.0.1}"
+PROFILE_UID="${PROFILE_UID:-GENERATED_PROFILE_ID}"
+BACKEND_URL="https://$BACKEND_IP:$BACKEND_PORT"
+HALT_ON_CRASH="${HALT_ON_CRASH:-false}"
+VERBOSE_LOGS="${VERBOSE_LOGS:-false}"
+
+BUILDDATE="$(cat /etc/build_date 2>/dev/null || echo 'XXXX.XX.XX')"
+
+# Exit codes
+EXIT_EMPTY_ERROR=10
+EXIT_EARLY_DISCONNECT=11
+EXIT_PLUGIN_LOAD_ERROR=12
+EXIT_GENERAL_ERROR=13
+EXIT_WINE_CRASH=14
+EXIT_BACKEND_DISCONNECTED=15
+EXIT_CONFIG_CHANGED=16
+
+# ============================================================
+# FUNCTIONS
+# ============================================================
+
+print_header() {
+    echo "============================================================"
+    echo "==            FIKA HEADLESS | BUILD $BUILDDATE            =="
+    echo "============================================================"
+}
+
+validate_installation() {
+    if [ ! -d "/opt/tarkov/BepInEx" ]; then
+        echo "ERROR: /opt/tarkov does not exist!"
+        echo "    You must bind mount a valid SPT client install to /opt/tarkov"
+        echo "    Example: docker run -v path/to/client/files:/opt/tarkov"
+        exit 1
+    fi
+
+    local FIKA_PLUGIN_DIR="/opt/tarkov/BepInEx/plugins/Fika"
+
+    if [ ! -d "$FIKA_PLUGIN_DIR" ]; then
+        echo "ERROR: Fika plugin folder not found!"
+        sleep infinity
+        exit 1
+    fi
+
+    if [ ! -f "$FIKA_PLUGIN_DIR/Fika.Core.dll" ]; then
+        echo "ERROR: Missing Fika.Core.dll in $FIKA_PLUGIN_DIR"
+        sleep infinity
+        exit 1
+    fi
+
+    if [ ! -f "$FIKA_PLUGIN_DIR/Fika.Headless.dll" ]; then
+        echo "ERROR: Missing Fika.Headless.dll in $FIKA_PLUGIN_DIR"
+        sleep infinity
+        exit 1
+    fi
+}
+
+setup_timezone() {
+    if [ -n "$TZ" ] && [ -e "/usr/share/zoneinfo/$TZ" ]; then
+        ln -sf "/usr/share/zoneinfo/$TZ" /etc/localtime
+        echo "$TZ" >/etc/timezone
+    fi
+}
+
+setup_user_and_group() {
+    echo "Starting Fika Headless with UserID $PUID and GroupID $PGID"
+
+    local EXISTING_GROUP="$(getent group "$PGID" | cut -d: -f1 || true)"
+    local EXISTING_USER="$(getent passwd "$PUID" | cut -d: -f1 || true)"
+
+    if [ -n "$EXISTING_GROUP" ]; then
+        GROUP_NAME="$EXISTING_GROUP"
     else
-        eft_dir=/opt/tarkov
+        echo "Creating group '$GROUP_NAME'"
+        groupadd -g "$PGID" "$GROUP_NAME"
     fi
-    eft_binary=$eft_dir/EscapeFromTarkov.exe
-    bepinex_logfile=$eft_dir/BepInEx/LogOutput.log
-    wine_logfile_name=wine.log
-    wine_logfile=$eft_dir/$wine_logfile_name
+
+    if [ -n "$EXISTING_USER" ]; then
+        USER_NAME="$EXISTING_USER"
+    else
+        echo "Creating user '$USER_NAME'"
+        useradd -u "$PUID" -g "$PGID" -d /wine -s /bin/sh "$USER_NAME"
+    fi
 }
 
-# Set default values
-set_paths
-xvfb_run="xvfb-run -a"
-nographics="-nographics"
-batchmode="-batchmode"
-nodynamicai="-noDynamicAI"
+init_wine_prefix() {
+    local WINEPREFIX=/wine/.wine
+    local INIT_COMPLETE=$WINEPREFIX/.init_complete
+    local LOG_FILE=/wine/wine_init.log
+    local CHECKSUM_FILE=/wine/.binary_checksum
 
-save_log_on_exit=${SAVE_LOG_ON_EXIT:-false}
-esync=${ESYNC:-false}
-fsync=${FSYNC:-false}
-ntsync=${NTSYNC:-false}
-pelican=${PELICAN:-false}
-port=${PORT:-6969} # Pelican overwrites the environment variable SERVER_PORT so we need to make another one available)
-https=${HTTPS:-true}
-proto=https
+    mkdir -p /wine
 
-xlockfile=/tmp/.X0-lock
-# Overriden if you use DGPU
-export DISPLAY=:0.0
+    read -r CUR_UID CUR_GID < <(stat -c "%u %g" /wine)
 
-if [[ "$https" != "true" ]]; then
-    proto=http
-fi
-
-if [[ "$esync" == "true" ]]; then
-    echo "Enabling wine esync"
-    export WINEESYNC=1
-fi
-
-if [[ "$ntsync" == "true" ]]; then
-    echo "Using ntsync wine. Make sure your host has a kernel that supports ntsync."
-    WINE_BIN_PATH=$WINE_NTSYNC_BIN_PATH
-elif [[ "$fsync" == "true" ]]; then
-    # fsync takes precedence
-    if [[ "$esync" == "true" ]]; then
-        export WINEESYNC=0
+    if [[ "$CUR_UID" -ne "$PUID" || "$CUR_GID" -ne "$PGID" ]]; then
+        echo "[Wine] Adjusting wine prefix ownership"
+        chown -R "$PUID:$PGID" /wine
     fi
-    echo "Enabling wine fsync"
-    export WINEFSYNC=1
-fi
 
-if [ "$USE_PELICAN" == "true" ]; then
-    echo "Running in Pelican mode as user $(whoami)"
-    pelican=true
-fi
-
-if [ "$USE_GRAPHICS" == "true" ]; then
-    echo "Using graphics"
-    nographics=""
-fi
-
-if [ "$DISABLE_BATCHMODE" == "true" ]; then
-    echo "Disabling batchmode"
-    batchmode=""
-fi
-
-if [ "$DISABLE_NODYNAMICAI" == "true" ]; then
-    echo "Allowing dynamic AI"
-    nodynamicai=""
-fi
-
-if [ "$USE_MODSYNC" == "true" ]; then
-    echo "Running Xvfb in background for modsync"
-    xvfb_run=""
-fi
-
-if [ "$AUTO_RESTART_ON_RAID_END" == "true" ]; then
-    echo "Running Xvfb in background for raid end autorestart"
-    xvfb_run=""
-fi
-
-if [ "$XVFB_DEBUG" == "true" ]; then
-    echo "Xvfb debug is ON. This will start xvfb in the foreground. Not supported if DGPU is enabled."
-    xvfb_run="xvfb-run -a -e /dev/stdout"
-fi
-
-if [ "$USE_DGPU" == "true" ]; then
-    source /opt/scripts/install_nvidia_deps.sh
-
-    DISPLAY=:0
-    # Run Xorg server with required extensions
-    sudo /usr/bin/Xorg "${DISPLAY}" vt7 -noreset -novtswitch -sharevts -dpi "${DISPLAY_DPI}" +extension "COMPOSITE" +extension "DAMAGE" +extension "GLX" +extension "RANDR" +extension "RENDER" +extension "MIT-SHM" +extension "XFIXES" +extension "XTEST" &
-
-    # Wait for X server to start
-    echo 'Waiting for X Socket' && until [ -S "/tmp/.X11-unix/X${DISPLAY#*:}" ]; do sleep 0.5; done && echo 'X Server is ready'
-    unset xvfb_run
-fi
-
-if [ ! -f $eft_binary ]; then
-    if [ "$pelican" == "true" ]; then
-        echo "EFT Binary $eft_binary not found! Please make sure you have uploaded the Fika client directory to /tarkov"
-    else 
-        echo "EFT Binary $eft_binary not found! Please make sure you have mounted the Fika client directory to /opt/tarkov"
-    fi
-    exit 1
-fi
-
-run_xvfb() {
-    # I'm not sure why, but each time the client exits
-    # we have to restart xvfb otherwise it'll fail to create a batchmode window
-    if pgrep -x "Xvfb" > /dev/null; then
-        echo "Cleaning up old xvfb processes"
-        pkill Xvfb
-    fi
-    if [ -f "$xlockfile" ]; then rm -f $xlockfile; fi
-    echo "Starting Xvfb in background"
-    /usr/bin/Xvfb :0 -screen 0 1024x768x24 -ac +extension GLX +render -noreset -nolisten tcp -nolisten unix 2>&1 &
-    xvfb_pid=$!
-    echo "Xvfb running PID is $xvfb_pid"
-}
-
-start_crond() {
-    echo "Starting crond"
-    /etc/init.d/cron reload
-    /etc/init.d/cron start
-}
-
-# Accepts EFT client PID as first arg
-raid_end_routine() {
-    echo "Starting BepInEx/LogOutput.log watch for auto-restart on raid end"
-    grep -q "Destroyed FikaServer" <(tail -F -n 0 $bepinex_logfile) \
-        && echo "Raid ended, restarting dedicated client" \
-        && sleep 10 \
-        && kill -9 $1
-}
-
-
-use_pelican() {
-    MODIFIED_STARTUP=$(echo ${STARTUP} | sed -e 's/{{/${/g' -e 's/}}/}/g')
+    # Calculate checksum of wine binaries
+    CURRENT_CHECKSUM=$(sha256sum /wine-tkg/bin/wine /wine-tkg/bin/wineserver | sha256sum | awk '{print $1}')
     
-    # Run the Server
-    echo "Modified Startup: ${MODIFIED_STARTUP}"
-    echo "Running Pelican with user $(whoami)"
-    eval ${MODIFIED_STARTUP}
-}
-
-init_pelican_wineprefix() {
-    echo "Creating wineprefix for pelican"
-    export WINEPREFIX=/home/container/.wine
-    cp -r -u /.wine /home/container
-    chown -R $(whoami) /home/container/.wine
-}
-
-# Main client function. Should block until client has exited
-# Since we now run EFT client in background, end function
-# via watching for raid end (if autorestart is enabled)
-# or via watching the PID
-run_client() {
-    if [[ "$pelican" == "true" ]]; then
-        use_pelican
-        # Assign the value from 'port' (which includes the default logic) to SERVER_PORT because Pelican overwrites the environment variable SERVER_PORT at runtime.
-        SERVER_PORT=${port}
+    # Check if wine version has changed or checksum file is missing
+    if [ -f "$CHECKSUM_FILE" ]; then
+        STORED_CHECKSUM=$(cat "$CHECKSUM_FILE")
+        if [ "$STORED_CHECKSUM" != "$CURRENT_CHECKSUM" ]; then
+            echo "[Wine] Wine binaries have changed"
+            echo "[Wine] Removing old wine prefix to reinitialize with current version"
+            rm -rf "$WINEPREFIX"
+            rm -f "$INIT_COMPLETE"
+        fi
+    else
+        # Checksum file missing - could be first run or corrupted state
+        if [ -e "$WINEPREFIX" ]; then
+            echo "[Wine] Binary checksum file missing, removing wine prefix as precaution"
+            rm -rf "$WINEPREFIX"
+            rm -f "$INIT_COMPLETE"
+        fi
     fi
 
-    echo "Using wine executable $WINE_BIN_PATH/wine"
-    echo "Connecting to server $proto://$SERVER_URL:$SERVER_PORT"
-    WINEDEBUG=-all $xvfb_run $WINE_BIN_PATH/wine $eft_binary $batchmode $nographics $nodynamicai -token="$PROFILE_ID" -config="{'BackendUrl':'$proto://$SERVER_URL:$SERVER_PORT', 'Version':'live'}" &> $wine_logfile &
+    if [ ! -f "$INIT_COMPLETE" ]; then
+        echo "[Wine] Initializing wine prefix"
 
-    eft_pid=$!
-    echo "EFT PID is $eft_pid"
+        if [ -e "$WINEPREFIX" ]; then
+            rm -rf "$WINEPREFIX"
+        fi
 
-    # Show BepInEx logs in docker logs.
-    tail -f -n 0 $bepinex_logfile &
-    logwatch_pid=$!
+        touch "$LOG_FILE"
+        chown "$PUID:$PGID" "$LOG_FILE"
 
-    if [[ "$AUTO_RESTART_ON_RAID_END" == "true" ]]; then
-        raid_end_routine $eft_pid &
+        gosu "$USER_NAME:$GROUP_NAME" env \
+            HOME=/wine \
+            WINEPREFIX="$WINEPREFIX" \
+            INIT_COMPLETE="$INIT_COMPLETE" \
+            LOG_FILE="$LOG_FILE" \
+            WINEARCH=win64 \
+            WINEDEBUG=-all \
+            WINEDLLOVERRIDES="winemenubuilder.exe=d" \
+            sh -c '
+                set -e
+
+                echo "[Wine] Wine initialization log file: $LOG_FILE"
+                wineboot --init >> "$LOG_FILE" 2>&1
+                wineserver -w >/dev/null 2>&1
+
+                echo "[Wine] Adding necessary registry values"
+                xvfb-run -a wine reg add "HKCU\\Software\\Wine\\DllOverrides" /v winhttp /d native,builtin /f \
+                    >> "$LOG_FILE" 2>&1
+
+                echo "[Wine] Installing fonts with winetricks"
+                winetricks -q arial times >> "$LOG_FILE" 2>&1
+                
+                touch "$INIT_COMPLETE"
+                echo "[Wine] Initialization succeeded"
+            '
+        
+        # Store the checksum of current wine version after successful initialization
+        echo "$CURRENT_CHECKSUM" > "$CHECKSUM_FILE"
+        chown "$PUID:$PGID" "$CHECKSUM_FILE"
+    else
+        echo "[Wine] Wine prefix already exists, skipping init"
     fi
-
-    # Blocking function
-    echo "Waiting for EFT to exit"
-    tail --pid=$eft_pid -f /dev/null
-
-    if [[ "$save_log_on_exit" == "true" ]]; then
-        timestamp=$(date +%Y%m%dT%H%M)
-        cp $bepinex_logfile $eft_dir/BepInEx/LogOutput-$timestamp.log
-        echo "Saved log as LogOutput-$timestamp.log"
-    fi
-
-    # Cleanup
-    kill -9 $logwatch_pid
 }
 
-if [[ "$pelican" == true ]]; then
-    init_pelican_wineprefix
-fi
+configure_fika_settings() {
+    local FIKA_CONFIG="/opt/tarkov/BepInEx/config/com.fika.core.cfg"
+    
+    if [ ! -f "$FIKA_CONFIG" ]; then
+        echo "[Fika] Config file not found, skipping configuration"
+        return
+    fi
+    
+    local CHANGES_MADE=false
+    
+    # Force IP
+    if [ -n "${FIKA_FORCE_IP:-}" ]; then
+        CURRENT_VALUE=$(grep "^Force IP = " "$FIKA_CONFIG" | sed 's/^Force IP = //' | tr -d '\r')
+        if [ "$CURRENT_VALUE" != "$FIKA_FORCE_IP" ]; then
+            sed -i "s/^Force IP = .*/Force IP = $FIKA_FORCE_IP/" "$FIKA_CONFIG"
+            echo "[Fika] Set Force IP to '$FIKA_FORCE_IP' (was '$CURRENT_VALUE')"
+            CHANGES_MADE=true
+        fi
+    fi
+    
+    # Force Bind IP
+    if [ -n "${FIKA_FORCE_BIND_IP:-}" ]; then
+        CURRENT_VALUE=$(grep "^Force Bind IP = " "$FIKA_CONFIG" | sed 's/^Force Bind IP = //' | tr -d '\r')
+        if [ "$CURRENT_VALUE" != "$FIKA_FORCE_BIND_IP" ]; then
+            sed -i "s/^Force Bind IP = .*/Force Bind IP = $FIKA_FORCE_BIND_IP/" "$FIKA_CONFIG"
+            echo "[Fika] Set Force Bind IP to '$FIKA_FORCE_BIND_IP' (was '$CURRENT_VALUE')"
+            CHANGES_MADE=true
+        fi
+    fi
+    
+    # UDP Port
+    if [ -n "${FIKA_UDP_PORT:-}" ]; then
+        CURRENT_VALUE=$(grep "^UDP Port = " "$FIKA_CONFIG" | sed 's/^UDP Port = //' | tr -d '\r')
+        if [ "$CURRENT_VALUE" != "$FIKA_UDP_PORT" ]; then
+            sed -i "s/^UDP Port = .*/UDP Port = $FIKA_UDP_PORT/" "$FIKA_CONFIG"
+            echo "[Fika] Set UDP Port to '$FIKA_UDP_PORT' (was '$CURRENT_VALUE')"
+            CHANGES_MADE=true
+        fi
+    fi
+    
+    # Use UPnP (boolean: true/false)
+    if [ -n "${FIKA_USE_UPNP:-}" ]; then
+        CURRENT_VALUE=$(grep "^Use UPnP = " "$FIKA_CONFIG" | sed 's/^Use UPnP = //' | tr -d '\r')
+        if [ "$CURRENT_VALUE" != "$FIKA_USE_UPNP" ]; then
+            sed -i "s/^Use UPnP = .*/Use UPnP = $FIKA_USE_UPNP/" "$FIKA_CONFIG"
+            echo "[Fika] Set Use UPnP to '$FIKA_USE_UPNP' (was '$CURRENT_VALUE')"
+            CHANGES_MADE=true
+        fi
+    fi
+    
+    # Use NAT Punching (boolean: true/false)
+    if [ -n "${FIKA_USE_NAT_PUNCHING:-}" ]; then
+        CURRENT_VALUE=$(grep "^Use NAT Punching = " "$FIKA_CONFIG" | sed 's/^Use NAT Punching = //' | tr -d '\r')
+        if [ "$CURRENT_VALUE" != "$FIKA_USE_NAT_PUNCHING" ]; then
+            sed -i "s/^Use NAT Punching = .*/Use NAT Punching = $FIKA_USE_NAT_PUNCHING/" "$FIKA_CONFIG"
+            echo "[Fika] Set Use NAT Punching to '$FIKA_USE_NAT_PUNCHING' (was '$CURRENT_VALUE')"
+            CHANGES_MADE=true
+        fi
+    fi
+    
+    # Use Fika NAT Punch Server (boolean: true/false)
+    if [ -n "${FIKA_USE_NAT_PUNCH_SERVER:-}" ]; then
+        CURRENT_VALUE=$(grep "^Use Fika NAT Punch Server = " "$FIKA_CONFIG" | sed 's/^Use Fika NAT Punch Server = //' | tr -d '\r')
+        if [ "$CURRENT_VALUE" != "$FIKA_USE_NAT_PUNCH_SERVER" ]; then
+            sed -i "s/^Use Fika NAT Punch Server = .*/Use Fika NAT Punch Server = $FIKA_USE_NAT_PUNCH_SERVER/" "$FIKA_CONFIG"
+            echo "[Fika] Set Use Fika NAT Punch Server to '$FIKA_USE_NAT_PUNCH_SERVER' (was '$CURRENT_VALUE')"
+            CHANGES_MADE=true
+        fi
+    fi
+    
+    if [ "$CHANGES_MADE" = true ]; then
+        echo "[Fika] Configuration updated, restarting to apply changes..."
+        exit $EXIT_CONFIG_CHANGED
+    fi
+}
 
-echo "Running wineboot update. Please wait ~60s. See $wine_logfile_name for logs."
-$WINE_BIN_PATH/wineboot --update &> $wine_logfile
+wait_for_backend() {
+    echo "Checking backend server availability..."
 
+    # First immediate check
+    if curl --insecure --silent --fail \
+        --header "responsecompressed:0" \
+        "$BACKEND_URL/launcher/ping" >/dev/null 2>&1; then
 
-if [[ "$ENABLE_LOG_PURGE" == "true" ]]; then
-    echo "Enabling log purge"
-    cp /opt/cron/cron_purge_logs /etc/cron.d/
-    start_crond
-fi
+        echo "Backend server is ready!"
+        return
+    fi
 
-run_xvfb
-if [[ "$USE_MODSYNC" == "true" || "$AUTO_RESTART_ON_RAID_END" == "true" ]]; then
-    while true; do
-        # Anticipate the client exiting due to modsync or raid end, and restart it
-        run_client
-        echo "Dedi client closed with exit code $?. Restarting.." >&2
-        sleep 5
+    echo "Initial backend connection failed, will retry every 30 seconds..."
+
+    local ATTEMPT=0
+    local MAX_ATTEMPTS=720   # 6 hours / 30s
+
+    until curl --insecure --silent --fail \
+        --header "responsecompressed:0" \
+        "$BACKEND_URL/launcher/ping" >/dev/null 2>&1; do
+
+        ATTEMPT=$((ATTEMPT + 1))
+
+        if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
+            echo "[ERROR] Backend not reachable after $MAX_ATTEMPTS attempts. Exiting."
+            exit 1
+        fi
+
+        if [ "$VERBOSE_LOGS" = "true" ]; then
+            echo "Backend not ready, retrying in 30s... (attempt $ATTEMPT/$MAX_ATTEMPTS)"
+        fi
+
+        sleep 30
     done
+
+    echo "Backend server is ready!"
+}
+
+
+prepare_logs() {
+    # rotate logs
+    [ -f /opt/tarkov/BepInEx/LogOutput.log ] &&
+        mv /opt/tarkov/BepInEx/LogOutput.log /opt/tarkov/BepInEx/LogOutput_prev.log
+    [ -f /opt/tarkov/wine.log ] &&
+        mv /opt/tarkov/wine.log /opt/tarkov/wine_prev.log
+
+    touch /opt/tarkov/BepInEx/LogOutput.log
+    touch /opt/tarkov/wine.log
+
+    mkdir -p /opt/tarkov/Logs
+    mkdir -p /opt/tarkov/SPT
+
+    chown -R "$PUID:$PGID" /opt/tarkov/BepInEx /opt/tarkov/SPT /opt/tarkov/Logs
+    chown "$PUID:$PGID" /opt/tarkov/* 2>/dev/null || true
+
+    # Clean up any previous state files
+    rm -f /tmp/.ready_to_host /tmp/.requires_user_intervention /tmp/wine.pid
+}
+
+kill_wine() {
+    if [ -f /tmp/wine.pid ]; then
+        local WINE_PID=$(cat /tmp/wine.pid)
+        echo "Terminating wine process (PID: $WINE_PID)"
+        # Try to kill process group first, then individual PID
+        kill -TERM -"$WINE_PID" 2>/dev/null || kill -TERM "$WINE_PID" 2>/dev/null || true
+        # Wait a moment for graceful shutdown
+        sleep 2
+        # Force kill if still running
+        kill -KILL -"$WINE_PID" 2>/dev/null || kill -KILL "$WINE_PID" 2>/dev/null || true
+    fi
+}
+
+calculate_runtime() {
+    local START_TIME=$1
+    local END_TIME=$(date +%s)
+    local RUNTIME=$((END_TIME - START_TIME))
+
+    local hours=$((RUNTIME / 3600))
+    local minutes=$(((RUNTIME % 3600) / 60))
+    local seconds=$((RUNTIME % 60))
+
+    printf '%dh %dm %ds\n' "$hours" "$minutes" "$seconds" | sed -E 's/^0h ?//; s/^0m ?//; s/ 0m / /'
+}
+
+handle_exit_codes() {
+    local FINAL_EXIT_CODE=$1
+    local RUNTIME=$2
+
+    # Handle plugin dependency errors - requires user intervention
+    if [ "$FINAL_EXIT_CODE" -eq "$EXIT_PLUGIN_LOAD_ERROR" ]; then
+        echo "============================================================"
+        echo "== FATAL ERROR: USER INTERVENTION REQUIRED"
+        echo "============================================================"
+        echo "Plugin dependency error detected. Container is parked."
+        echo "Inspect BepInEx/LogOutput.log and/or server console/logs."
+        echo "Fix the plugin issues and restart the container."
+        echo "============================================================"
+        sleep infinity
+    fi
+
+    # If the game exited very quickly, treat it as a failure
+    if [ "$RUNTIME" -le 30 ]; then
+        echo "============================================================"
+        echo "Game exited too quickly ($RUNTIME seconds), likely a crash."
+        echo "Container is intentionally parked for inspection."
+        echo "Inspect wine.log and /BepInEx/LogOutput.log for errors."
+        echo "============================================================"
+        sleep infinity
+    fi
+
+    # Handle wine crashes if HALT_ON_CRASH is enabled
+    if [[ "$HALT_ON_CRASH" == "true" && "$FINAL_EXIT_CODE" -eq "$EXIT_WINE_CRASH" ]]; then
+        echo "============================================================"
+        echo "Detected a wine-related crash and halted due to user setting."
+        echo "Inspect wine.log for errors."
+        echo "============================================================"
+        sleep infinity
+    fi
+
+    # Exit with appropriate code for Docker to handle
+    case $FINAL_EXIT_CODE in
+        0)
+            echo "Headless client exited normally"
+            exit 0
+            ;;
+        $EXIT_EMPTY_ERROR)
+            echo "Exiting due to ModulePatch empty error"
+            exit $EXIT_EMPTY_ERROR
+            ;;
+        $EXIT_EARLY_DISCONNECT)
+            echo "Exiting due to early client disconnect"
+            exit $EXIT_EARLY_DISCONNECT
+            ;;
+        $EXIT_WINE_CRASH)
+            echo "Exiting due to wine crash"
+            exit $EXIT_WINE_CRASH
+            ;;
+        $EXIT_BACKEND_DISCONNECTED)
+            echo "Exiting due to backend disconnection"
+            exit $EXIT_BACKEND_DISCONNECTED
+            ;;
+        $EXIT_CONFIG_CHANGED)
+            echo "Exiting due to configuration changes"
+            exit $EXIT_CONFIG_CHANGED
+            ;;
+        *)
+            echo "Exiting with code $FINAL_EXIT_CODE"
+            exit $FINAL_EXIT_CODE
+            ;;
+    esac
+}
+
+# ============================================================
+# MAIN EXECUTION
+# ============================================================
+
+print_header
+validate_installation
+setup_timezone
+setup_user_and_group
+init_wine_prefix
+configure_fika_settings
+
+echo "Starting client with URL '$BACKEND_URL' and ProfileID '$PROFILE_UID'"
+
+wait_for_backend
+
+START_TIME=$(date +%s)
+
+prepare_logs
+
+# Disable set -e for process orchestration - we need explicit exit code handling
+set +e
+
+# Start the game in background
+gosu "$USER_NAME:$GROUP_NAME" env \
+    HOME=/wine \
+    WINEPREFIX=/wine/.wine \
+    WINEDEBUG=-all \
+    WINEDLLOVERRIDES="winemenubuilder.exe=d" \
+    "/usr/bin/run-game.sh" \
+    "$BACKEND_URL" \
+    "$PROFILE_UID" \
+    &>/opt/tarkov/wine.log &
+
+GAME_PID=$!
+
+# Start the log monitor in background
+/usr/bin/monitor-logs.sh /opt/tarkov/BepInEx/LogOutput.log "$VERBOSE_LOGS" &
+MONITOR_PID=$!
+
+# Wait for either process to exit
+wait -n $GAME_PID $MONITOR_PID
+FIRST_EXIT_CODE=$?
+FIRST_EXIT_PID=$!
+
+RUNTIME_STR=$(calculate_runtime $START_TIME)
+
+# Determine which process exited
+if [ "$FIRST_EXIT_PID" = "$MONITOR_PID" ]; then
+    echo "Log monitor exited with code $FIRST_EXIT_CODE after $RUNTIME_STR"
+    MONITOR_EXIT_CODE=$FIRST_EXIT_CODE
+    
+    # Kill the game if monitor detected an issue
+    if [ "$MONITOR_EXIT_CODE" -ne 0 ]; then
+        kill_wine
+    fi
+    
+    # Wait for game to exit
+    wait $GAME_PID 2>/dev/null || true
 else
-    run_client
+    echo "Game process exited with code $FIRST_EXIT_CODE after $RUNTIME_STR"
+    GAME_EXIT_CODE=$FIRST_EXIT_CODE
+    
+    # Kill the monitor
+    kill $MONITOR_PID 2>/dev/null || true
+    wait $MONITOR_PID 2>/dev/null || true
+    MONITOR_EXIT_CODE=$?
 fi
+
+rm -f /tmp/.ready_to_host
+
+# Decide what to do based on exit codes
+FINAL_EXIT_CODE=${MONITOR_EXIT_CODE:-${GAME_EXIT_CODE:-0}}
+RUNTIME=$(($(date +%s) - START_TIME))
+
+handle_exit_codes $FINAL_EXIT_CODE $RUNTIME

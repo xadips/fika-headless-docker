@@ -1,19 +1,17 @@
-# Example docker-compose file to get all required services running for an SPT server and dedicated client
-#
-# Change the volume mounts to point to the right paths, of course
+# Example docker-compose using outshynd/fika-headless image.
+# This image is significantly more polished than zhliau's: non-root execution via gosu,
+# wine-prefix invalidation on binary change, fika-config injection from env vars,
+# crash watchdog, healthcheck driven by /tmp/.ready_to_host.
+# See https://gist.github.com/Outshynd/625d6545427db0a90a02df8112c98206
 services:
-  # SPT Server container
+  # SPT Server container (unchanged - still uses zhliau image)
   spt_server:
-    # See https://github.com/zhliau/fika-spt-server-docker
-    # This is my own SPT server image, but you can choose to use any other working SPT docker image
     image: ghcr.io/zhliau/fika-spt-server-docker:latest
     container_name: spt_server
     volumes:
-      # I like to mount my server files from the host into the container so I can easily add/change mods
       - /host/path/to/serverfiles:/opt/server
     ports:
       - 6969:6969
-    # Mark the container as healthy once the server has started
     healthcheck:
       test: ["CMD", "curl", "-f", "--insecure", "https://localhost:6969/launcher/ping"]
       interval: 30s
@@ -21,41 +19,48 @@ services:
       retries: 3
       start_period: 60s
     restart: unless-stopped
- 
-  # Dedicated client container
+
+  # Dedicated client container — outshynd's image
   fika_dedi:
-    image: ghcr.io/zhliau/fika-headless-docker:latest
+    image: ghcr.io/xadips/fika-headless-docker:try-outshynd-image
     container_name: fika_dedi
-    volumes:
-      # Set this to the path on the host to the FIKA client files
-      - /host/path/to/fika:/opt/tarkov
-    environment:
-      - PROFILE_ID=adadadadadadaadadadad
-      # Use service name from above, docker-compose resolves this to the SPT server container
-      - SERVER_URL=spt_server
-      - SERVER_PORT=6969
-    # Wait to start the dedicated client until the server is healthy
+    restart: unless-stopped
     depends_on:
       spt_server:
         condition: service_healthy
+    volumes:
+      # SPT client files (the same install you'd hand to a player, minus their profile)
+      - /host/path/to/fika:/opt/tarkov
+      # Wine prefix lives here — named volume so it survives container recreation
+      - wine-data:/wine
+    devices:
+      # /dev/ntsync from host kernel 6.10+ enables Wine 10+ ntsync sync mechanism
+      # Massively faster than fsync; required for the image's wine-11.x to use it
+      - /dev/ntsync:/dev/ntsync
     ports:
       - 25565:25565/udp
+    environment:
+      # NOTE: env var names differ from zhliau's image
+      - PROFILE_UID=adadadadadadaadadadad         # was PROFILE_ID
+      - BACKEND_IP=spt_server                     # was SERVER_URL
+      - BACKEND_PORT=6969                         # was SERVER_PORT (HTTPS hardcoded in image)
+      - PUID=1000                                 # run as non-root
+      - PGID=1000
+      - TZ=Etc/UTC
+      # - HALT_ON_CRASH=false                     # if true, container stops on crash instead of restart
+      # - VERBOSE_LOGS=false                      # extra startup logging
+      # Fika config injection (optional — leave commented to use values from com.fika.core.cfg)
+      # - FIKA_FORCE_IP=
+      # - FIKA_FORCE_BIND_IP=0.0.0.0
+      # - FIKA_UDP_PORT=25565
+      # - FIKA_USE_UPNP=false
+      # - FIKA_USE_NAT_PUNCHING=false
+      # - FIKA_USE_NAT_PUNCH_SERVER=false
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "10"
 
-  # Restarter service, to restart the dedicated client at 11 UTC every day
-  # Replace "fika_dedi" with the name of your dedicated client container
-  restarter:
-    image: docker:cli
-    container_name: fika_restarter
-    restart: unless-stopped
-    volumes: ["/var/run/docker.sock:/var/run/docker.sock"]
-    entrypoint: ["/bin/sh","-c"]
-    command:
-      - |
-        echo "Scheduling restart - container start $$(date +'%Y%m%d %H:%M')"
-        while true; do
-        if [ "$$(date +'%H:%M')" = '11:00' ]; then
-        echo "Restarting dedicated container on $$(date +'%H:%M')"
-        docker restart fika_dedi
-        fi
-        sleep 60
-        done
+volumes:
+  wine-data:
