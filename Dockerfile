@@ -21,7 +21,7 @@ RUN curl -SL "https://raw.githubusercontent.com/Winetricks/winetricks/81a692e2ee
     && chmod +x /usr/local/bin/winetricks
 
 RUN mkdir -p "$WINE_PATH" && \
-    curl -fsSL "https://github.com/Kron4ek/Wine-Builds/releases/download/11.2/wine-11.2-staging-tkg-amd64-wow64.tar.xz" | \
+    curl -fsSL "https://github.com/Kron4ek/Wine-Builds/releases/download/11.8/wine-11.8-staging-tkg-amd64-wow64.tar.xz" | \
     tar -xJ --strip-components=1 -C "$WINE_PATH"
 
 COPY --chmod=755 entrypoint.sh /usr/bin/entrypoint.sh
